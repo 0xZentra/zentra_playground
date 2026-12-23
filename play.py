@@ -70,8 +70,27 @@ class GetLatestStateAPIHandler(BaseHandler):
 
 class QueryRecentStateAPIHandler(BaseHandler):
     def get(self):
-        prefix = self.get_argument('prefix')
-        print(prefix)
+        from urllib.parse import unquote
+        prefix = unquote(self.get_argument('prefix'))
+        if prefix.startswith('base-'):
+            prefix = prefix[5:]
+
+        # `prefix` is the exact persisted state key, e.g.
+        # chess-chess_state:1. Return only blocks that wrote this key, rather
+        # than every block where the value happened to remain unchanged.
+        entries = []
+        for block_number in sorted(space.states):
+            state = space.states[block_number]
+            if prefix not in state:
+                continue
+            owner, value = state[prefix]
+            entries.append({
+                'block_number': block_number,
+                'owner': owner,
+                'value': value,
+            })
+
+        self.finish({'result': entries})
 
 
 class OrderbookAPIHandler(BaseHandler):
@@ -124,14 +143,16 @@ class OrderbookAPIHandler(BaseHandler):
 class PredictOrderbookAPIHandler(BaseHandler):
     def get(self):
         slug = self.get_argument('slug', 'btc_5min')
+        ns = self.get_argument('ns', 'predict')
+        dec = int(self.get_argument('dec', '18'))
 
         def side_book(token, side):
-            new, _ = space.get('predict', f'{slug}_{token}_{side}_new', None)
+            new, _ = space.get(ns, f'{slug}_{token}_{side}_new', None)
             orders = []
             if new is None:
                 return orders
             for oid in range(1, int(new)):
-                order, _ = space.get('predict', f'{slug}_{token}_{side}', None, str(oid))
+                order, _ = space.get(ns, f'{slug}_{token}_{side}', None, str(oid))
                 if not order or len(order) < 4:
                     continue
                 if order[1] == 0:
@@ -153,8 +174,8 @@ class PredictOrderbookAPIHandler(BaseHandler):
             sells = sorted(side_book(token, 'sell'), key=lambda o: int(o['price']))
             buys = sorted(side_book(token, 'buy'), key=lambda o: -int(o['price']))
             result[token] = {
-                'bestAsk': str(int(sells[0]['price']) / 10**18) if sells else None,
-                'bestBid': str(int(buys[0]['price']) / 10**18) if buys else None,
+                'bestAsk': str(int(sells[0]['price']) / 10**dec) if sells else None,
+                'bestBid': str(int(buys[0]['price']) / 10**dec) if buys else None,
                 'asks': sells,
                 'bids': buys,
             }
@@ -262,6 +283,14 @@ class WSHandler(tornado.websocket.WebSocketHandler):
         return True
 
 
+class HeightAPIHandler(BaseHandler):
+    def get(self):
+        self.set_header("Access-Control-Allow-Origin", "*")
+        self.set_header("Access-Control-Allow-Headers", "x-requested-with")
+        self.set_header('Access-Control-Allow-Methods', 'POST, GET, OPTIONS')
+        self.finish({'chain': 'local', 'height': space.latest_block_number})
+
+
 class EventsAPIHandler(BaseHandler):
     def get(self):
         self.set_header("Access-Control-Allow-Origin", "*")
@@ -269,49 +298,92 @@ class EventsAPIHandler(BaseHandler):
         self.set_header('Access-Control-Allow-Methods', 'POST, GET, OPTIONS')
 
         chain = self.get_argument('chain', 'base')
+        event_name = self.get_argument('event', None)
 
-        block_number = self.get_argument('blockno', None)
-        if block_number is not None:
-            block_number = int(block_number)
-            block_hash = space.block_hashes.get(block_number, '')
-            tx_hashes = space.blocks.get(block_number, [])
+        def decorate(evt, block_number, tx_hash=''):
+            item = dict(evt)
+            item['blockno'] = block_number
+            item['block_hash'] = space.block_hashes.get(block_number, '')
+            item['tx_hash'] = tx_hash
+            return item
 
-            block_events = space.events.get(block_number, [])
-
-            events_with_tx = []
-            for i, evt in enumerate(block_events):
-                evt_with_tx = dict(evt)
-                evt_with_tx['tx_index'] = i
-                evt_with_tx['tx_hash'] = tx_hashes[i] if i < len(tx_hashes) else ''
-                events_with_tx.append(evt_with_tx)
-
-            self.finish({
-                'tx_hashes': tx_hashes,
-                'events': events_with_tx,
-                'blockno': block_number,
-                'block_hash': block_hash,
-                'chain': chain
-            })
+        # Transaction records contain the exact event slice, which avoids
+        # attributing every event in a multi-transaction block to one tx.
+        tx_hash = self.get_argument('txhash', '').replace('0x', '')
+        if tx_hash:
+            tx = space.transactions.get(tx_hash)
+            if tx is None:
+                self.finish({'events': [], 'tx_hash': tx_hash, 'chain': chain})
+                return
+            block_number = tx.get('blockNumber', 0)
+            block_hash = tx.get('block_hash') or space.block_hashes.get(block_number, '')
+            # Derive the called function name from the tx calldata, mirroring
+            # how the testnet indexer records `func` as the first tuple element.
+            func_name = '(unknown)'
+            try:
+                raw = (tx.get('input') or '0x').replace('0x', '')
+                if raw:
+                    call = json.loads(bytes.fromhex(raw).decode('utf-8'))
+                    if isinstance(call, dict) and call.get('f'):
+                        func_name = str(call['f'])
+            except Exception:
+                pass
+            ev_tuples = []
+            for evt in tx.get('events', []) or []:
+                if not isinstance(evt, dict):
+                    continue
+                if event_name and evt.get('event') != event_name:
+                    continue
+                ev_tuples.append([func_name, evt.get('event'), *list(evt.get('args') or [])])
+            # Testnet pairs all of a tx's events under one outer tuple:
+            # [tx_hash, [[func, event, *args], ...]]
+            outer = [tx_hash, ev_tuples] if ev_tuples else None
+            events = [outer] if outer is not None else []
+            self.finish({'events': events, 'tx_hash': tx_hash,
+                          'blockno': block_number, 'block_hash': block_hash,
+                          'chain': chain})
             return
 
-        tx_hash = self.get_argument('txhash', '')
-        tx_hash = tx_hash.replace('0x', '')
-
-        if tx_hash in space.transactions:
-            tx = space.transactions[tx_hash]
-            block_number = tx.get('blockNumber', 0)
+        def attribute_event_tx_hashes(block_number):
+            # Attribute each block event to its originating tx by replaying
+            # the per-tx event slices recorded at execution time.
             block_events = space.events.get(block_number, [])
+            result = [''] * len(block_events)
+            idx = 0
+            for tx_hash in space.blocks.get(block_number, []):
+                tx = space.transactions.get(tx_hash, {})
+                for _ in tx.get('events', []):
+                    if idx < len(result):
+                        result[idx] = tx_hash
+                    idx += 1
+            return block_events, result
 
-            events_with_tx = []
-            for i, evt in enumerate(block_events):
-                evt_with_tx = dict(evt)
-                evt_with_tx['tx_index'] = i
-                evt_with_tx['tx_hash'] = tx_hash
-                events_with_tx.append(evt_with_tx)
+        block_arg = self.get_argument('blockno', None)
+        if block_arg is not None:
+            block_number = int(block_arg)
+            tx_hashes = space.blocks.get(block_number, [])
+            block_events, event_tx_hashes = attribute_event_tx_hashes(block_number)
+            events = []
+            for evt, evt_tx in zip(block_events, event_tx_hashes):
+                if event_name and evt.get('event') != event_name:
+                    continue
+                events.append(decorate(evt, block_number, evt_tx))
+            self.finish({'tx_hashes': tx_hashes, 'events': events,
+                         'blockno': block_number,
+                         'block_hash': space.block_hashes.get(block_number, ''),
+                         'chain': chain})
+            return
 
-            self.finish({'tx_hash': tx_hash, 'blockno': block_number, 'events': events_with_tx, 'chain': chain})
-        else:
-            self.finish({'tx_hash': tx_hash, 'events': [], 'chain': chain})
+        # Event-name queries are the indexer-compatible form used by the
+        # local accounting tools, e.g. /api/events?event=PredictMint.
+        events = []
+        for block_number in sorted(space.events.keys()):
+            block_events, event_tx_hashes = attribute_event_tx_hashes(block_number)
+            for evt, evt_tx in zip(block_events, event_tx_hashes):
+                if event_name and evt.get('event') != event_name:
+                    continue
+                events.append(decorate(evt, block_number, evt_tx))
+        self.finish({'events': events, 'chain': chain})
 
 
 # === Debug Pages ===
@@ -600,6 +672,7 @@ def start_server():
         (r'/api/orderbook', OrderbookAPIHandler),
         (r'/api/predict_orderbook', PredictOrderbookAPIHandler),
         (r'/api/history', HistoryAPIHandler),
+        (r'/api/height', HeightAPIHandler),
         (r'/api/events', EventsAPIHandler),
         (r'/ws', WSHandler),
     ], template_path="templates")
