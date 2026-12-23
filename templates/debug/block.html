@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+
+{% block content %}
+    <style>
+        .btn { display: inline-block; padding: 5px 12px; margin: 5px 2px; background: #4CAF50; color: white; text-decoration: none; border-radius: 3px; }
+        .btn:hover { background: #45a049; text-decoration: none; }
+        .btn.disabled { background: #ccc; pointer-events: none; }
+    </style>
+    <p>
+        {% if can_prev %}
+        <a class="btn" href="/debug/block/{{ prev_block }}">Prev</a>
+        {% else %}
+        <span class="btn disabled">Prev</span>
+        {% end %}
+        {% if can_next %}
+        <a class="btn" href="/debug/block/{{ next_block }}">Next</a>
+        {% else %}
+        <span class="btn disabled">Next</span>
+        {% end %}
+    </p>
+    <h3>Block #{{ blk_num }}</h3>
+<p><b>Hash:</b> {{ blk_hash }}</p>
+<p><b>Time:</b> {{ blk_time }}</p>
+    <h4>Transactions ({{ len(txs) }})</h4>
+    {% for tx in txs %}
+    <div class="tx" style="border: 1px solid #ddd; border-radius: 4px; padding: 8px 12px; margin-bottom: 12px;">
+        <p><b>Tx:</b> {{ tx['hash'] }}</p>
+        {% if tx['data'] %}<pre>{{ tx['data'] }}</pre>{% end %}
+        {% if tx['events'] %}
+        <h5>Events ({{ len(tx['events']) }})</h5>
+        <table>
+            <tr><th>Event</th><th>Args</th></tr>
+            {% for evt in tx['events'] %}
+            <tr>
+                <td>{{ evt['event'] }}</td>
+                <td><pre>{{ evt['args'] }}</pre></td>
+            </tr>
+            {% end %}
+        </table>
+        {% else %}
+        <p><i>No events</i></p>
+        {% end %}
+    </div>
+    {% end %}
+{% end %}
